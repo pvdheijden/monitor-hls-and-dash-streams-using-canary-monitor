@@ -127,6 +127,7 @@ def request(logger, method:str, url:str, requesttype:str, rendition:str, monitor
     return None
   else:
     logger.debug(f"HTTP response {response.status} ({response.reason}), url: {url}, response headers: {dict(response.headers.items())}", extra={'statusCode': response.status})
+    addmetric(logger, monitorinfo, 'Request', 1, 'Count', dimensions + [{'Name': 'Status', 'Value': f"{response.status // 100}xx"}])
     return response
   finally:
     addmetric(logger, monitorinfo, 'Latency', int((time.perf_counter() - starttime) * 1000), 'Milliseconds', dimensions)
@@ -134,7 +135,8 @@ def request(logger, method:str, url:str, requesttype:str, rendition:str, monitor
 
 # Add metric to queue
 def addmetric(logger, monitorinfo, metricname:str, metricvalue, metricunit:str, metricdimensions:list):
-  if monitorinfo['config']['endpointconfig']['cwmetrics'] and not monitorinfo['args'].no_aws:
+  # Decoupled from CloudWatch settings so Prometheus can always receive metrics
+  if True:
     metricdata = {
       'MetricName': metricname,
       'Value': metricvalue,

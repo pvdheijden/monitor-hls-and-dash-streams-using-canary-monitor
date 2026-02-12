@@ -1,1 +1,4 @@
 # endpoint type (live), technology (hls/dash), workload name, endpoint name, origin name, monitoring config file, manifest url, tracking url [optional]
+live, hls, MC-OTTP2, TV_Noord, TV_Noord, configs/default.json, https://mc-ottp2.mediachoice.eu/3/1/TV_Noord/master.m3u8
+live, dash, MC-OTTP2, TV_Noord, TV_Noord, configs/default.json, https://mc-ottp2.mediachoice.eu/3/1/TV_Noord/manifest.mpd
+live, hls, MC-OTTP2, BBC2, BBC2, configs/default.json, https://mc-ottp2.mediachoice.eu/3/1/BBC2/master.m3u8

@@ -22,6 +22,11 @@ from queue import Queue
 import utils
 import dash
 import hls
+import shutil
+from prometheus_client import start_http_server, Counter, Gauge, Histogram, CollectorRegistry, multiprocess, CONTENT_TYPE_LATEST, generate_latest
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from urllib.parse import parse_qs, urlparse
+
 
 # Allow logging extra values
 class JsonLoggerAdapter(logging.LoggerAdapter):
@@ -205,19 +210,104 @@ def savereport(logger, monitorinfo, final:bool):
     logger.error(f"Error saving report. Exception: {str(e)} Traceback: {traceback.format_exc()}")
 
 
-# Publish metrics to CW
+# Global variable for Prometheus metrics
+prom_metrics = {}
+
+def init_prom_metrics():
+  global prom_metrics
+  if prom_metrics:
+    return
+  prom_metrics = {
+    'Discontinuity': Counter('canary_discontinuity_total', 'Discontinuity in segments timeline', ['type', 'technology', 'workload', 'endpoint', 'origin', 'rendition']),
+    'BufferFillDuration': Gauge('canary_buffer_fill_duration_seconds', 'Sum of new segment durations in a rolling 20 seconds time window', ['type', 'technology', 'workload', 'endpoint', 'origin', 'rendition']),
+    'Latency': Histogram('canary_latency_milliseconds', 'HTTP request latency in milliseconds', ['type', 'technology', 'workload', 'endpoint', 'origin', 'request_type', 'rendition'], buckets=(100, 250, 500, 1000, 2500, 5000, 10000)),
+    'Request': Counter('canary_request_total', 'HTTP request response status', ['type', 'technology', 'workload', 'endpoint', 'origin', 'request_type', 'rendition', 'status']),
+    'PdtDelta': Gauge('canary_pdt_delta_seconds', 'Difference between program date time and wall clock', ['type', 'technology', 'workload', 'endpoint', 'origin']),
+    'PtsDelta': Gauge('canary_pts_delta_seconds', 'Maximum difference between timescale of last segments', ['type', 'technology', 'workload', 'endpoint', 'origin']),
+    'Start': Counter('canary_ad_break_start', 'Start of ad break', ['type', 'technology', 'workload', 'endpoint', 'origin', 'ad_break_type']),
+    'AdvertisedDuration': Gauge('canary_ad_break_advertised_duration_seconds', 'Ad break SCTE duration', ['type', 'technology', 'workload', 'endpoint', 'origin', 'ad_break_type']),
+    'SegmentsDuration': Gauge('canary_ad_break_segments_duration_seconds', 'Ad break segments duration sum', ['type', 'technology', 'workload', 'endpoint', 'origin', 'ad_break_type']),
+    'DurationDelta': Gauge('canary_ad_break_duration_delta_seconds', 'Duration delta between advertised and actual', ['type', 'technology', 'workload', 'endpoint', 'origin', 'ad_break_type']),
+    'AvailNum': Gauge('canary_ad_break_avail_num', 'Ad break avail num', ['type', 'technology', 'workload', 'endpoint', 'origin', 'ad_break_type']),
+    'FillRate': Gauge('canary_ad_break_fill_rate', 'Ad break fill rate', ['type', 'technology', 'workload', 'endpoint', 'origin', 'ad_break_type'])
+  }
+
+
+
+# Publish metrics to CW and Prometheus
 def publishmetrics(logger, monitorinfo):
   try:
     metricstopublish = []
+    prometheus_enabled = monitorinfo['config']['endpointconfig'].get('prometheus', {}).get('enabled', False)
     while not monitorinfo['metrics']['queue'].empty():
       metric = monitorinfo['metrics']['queue'].get_nowait()
-      metric['Dimensions'].extend([{'Name': 'Type', 'Value': monitorinfo['config']['type']}, {'Name': 'Technology', 'Value': monitorinfo['config']['technology']}, {'Name': 'Workload', 'Value': monitorinfo['config']['workload']}, {'Name': 'Endpoint', 'Value': monitorinfo['config']['endpoint']}, {'Name': 'Origin', 'Value': monitorinfo['config']['origin']}])
+      # Common dimensions
+      dimensions = {
+        'type': monitorinfo['config']['type'],
+        'technology': monitorinfo['config']['technology'],
+        'workload': monitorinfo['config']['workload'],
+        'endpoint': monitorinfo['config']['endpoint'],
+        'origin': monitorinfo['config']['origin']
+      }
+      metric['Dimensions'].extend([{'Name': 'Type', 'Value': dimensions['type']}, {'Name': 'Technology', 'Value': dimensions['technology']}, {'Name': 'Workload', 'Value': dimensions['workload']}, {'Name': 'Endpoint', 'Value': dimensions['endpoint']}, {'Name': 'Origin', 'Value': dimensions['origin']}])
       metricstopublish.append(metric)
-    if metricstopublish:
-      cloudwatch.put_metric_data(Namespace='CanaryMonitor', MetricData=metricstopublish)
-      logger.debug(f"Published {len(metricstopublish)} metrics to CloudWatch")
+
+      # Publish to Prometheus
+      if prometheus_enabled:
+        init_prom_metrics()
+        
+        # Initialize stream health metrics for this rendition if not already done
+        rendition_name = metric['Dimensions'][-1]['Value'] if metric['Dimensions'][-1]['Name'] == 'Rendition' else 'multi'
+        rendition_key = (dimensions['endpoint'], rendition_name)
+        if rendition_key not in prom_metrics.get('_initialized_renditions', set()):
+          if '_initialized_renditions' not in prom_metrics:
+            prom_metrics['_initialized_renditions'] = set()
+          
+          # Initialize Discontinuity (requires rendition)
+          disc_labels = copy.deepcopy(dimensions)
+          disc_labels['rendition'] = rendition_name
+          prom_met_disc = prom_metrics['Discontinuity']
+          filtered_disc = {k: v for k, v in disc_labels.items() if k in prom_met_disc._labelnames}
+          if len(filtered_disc) == len(prom_met_disc._labelnames):
+            prom_met_disc.labels(**filtered_disc).inc(0)
+          
+          # Initialize Delta gauges (do NOT have rendition)
+          delta_labels = copy.deepcopy(dimensions)
+          for m_name in ['PdtDelta', 'PtsDelta']:
+            prom_met_delta = prom_metrics[m_name]
+            filtered_delta = {k: v for k, v in delta_labels.items() if k in prom_met_delta._labelnames}
+            if len(filtered_delta) == len(prom_met_delta._labelnames):
+              prom_met_delta.labels(**filtered_delta).set(0)
+          
+          prom_metrics['_initialized_renditions'].add(rendition_key)
+
+        metric_name = metric['MetricName']
+        if metric_name in prom_metrics:
+          labels = copy.deepcopy(dimensions)
+          for dim in metric['Dimensions']:
+             # Avoid duplicating common dimensions and handle specific ones
+             label_name = dim['Name'].lower().replace('requesttype', 'request_type').replace('adbreaktype', 'ad_break_type')
+             if label_name not in ['type', 'technology', 'workload', 'endpoint', 'origin']:
+               labels[label_name] = dim['Value']
+          
+          prom_met = prom_metrics[metric_name]
+          # Filter labels to only include those defined for the metric
+          filtered_labels = {k: v for k, v in labels.items() if k in prom_met._labelnames}
+          
+          if isinstance(prom_met, Counter):
+            prom_met.labels(**filtered_labels).inc(metric['Value'])
+          elif isinstance(prom_met, (Gauge, Histogram)):
+            prom_met.labels(**filtered_labels).set(metric['Value']) if isinstance(prom_met, Gauge) else prom_met.labels(**filtered_labels).observe(metric['Value'])
+
+    if metricstopublish and monitorinfo['config']['endpointconfig']['cwmetrics'] and not monitorinfo['args'].no_aws:
+      try:
+        cloudwatch.put_metric_data(Namespace='CanaryMonitor', MetricData=metricstopublish)
+        logger.debug(f"Published {len(metricstopublish)} metrics to CloudWatch")
+      except Exception as cw_e:
+        logger.warning(f"Failed to publish metrics to CloudWatch: {cw_e}")
   except Exception as e:
-    logger.error(f"Error publishing metrics. Exception: {str(e)}")
+    logger.error(f"Error publishing metrics. Exception: {str(e)} Traceback: {traceback.format_exc()}")
+
 
 
 # Update worker settings
@@ -306,6 +396,8 @@ def monitor(endpointidentifier:tuple, endpointconfig:dict, stopflag, changeflag,
       requesttime = time.perf_counter()
       # Check for endpoint config changes
       if changeflag.is_set():
+        if monitorinfo['config']['endpointconfig'].get('prometheus', {}).get('enabled', False):
+          init_prom_metrics()
         updateendpointconfig(logger, endpointinfofile, endpointidentifier, endpointconfig)
         changeflag.clear()
       # Clear state
@@ -348,8 +440,9 @@ def monitor(endpointidentifier:tuple, endpointconfig:dict, stopflag, changeflag,
             # Check if need to restart monitoring
             if monitorinfo['state']['restart'][0]:
               hls.restartthreads(logger, monitorinfo, utils.decoderesponse(response, True))
-      # Publish metrics to CW
-      if endpointconfig['cwmetrics'] and not monitorinfo['args'].no_aws:
+      # Publish metrics
+      prometheus_enabled = monitorinfo['config']['endpointconfig'].get('prometheus', {}).get('enabled', False)
+      if (endpointconfig['cwmetrics'] and not monitorinfo['args'].no_aws) or prometheus_enabled:
         if requesttime - monitorinfo['metrics']['lastpublishtime'] > monitorinfo['metrics']['publishinterval']:
           publishmetrics(logger, monitorinfo)
           monitorinfo['metrics']['lastpublishtime'] = time.perf_counter()
@@ -634,21 +727,6 @@ if __name__ == '__main__':
   # Prepare local storage
   localinputsfolderpath = pathlib.Path('origins')
   localinputsfolderpath.mkdir(exist_ok=True)
-  localoutputsfolderpath = pathlib.Path('archive')
-  localoutputsfolderpath.mkdir(exist_ok=True)
-
-  # Handle signals
-  signal.signal(signal.SIGINT, signalhandler)  # 2
-  signal.signal(signal.SIGTERM, signalhandler)  # 15
-
-  # Set worker type and prepare data sharing
-  if args.threads:
-    sharedwithmain = {}
-  else:
-    multiprocessing.set_start_method('fork')
-    manager = multiprocessing.Manager()
-    sharedwithmain = manager.dict()
-
   # Data
   mainconfig = {
     'stopflags': {},
@@ -660,7 +738,57 @@ if __name__ == '__main__':
     },
     'changedworkloads': []
   }
+
+  # Prepare local storage
+  localinputsfolderpath = pathlib.Path('origins')
+  localinputsfolderpath.mkdir(exist_ok=True)
+  localoutputsfolderpath = pathlib.Path('archive')
+  localoutputsfolderpath.mkdir(exist_ok=True)
+
+  # Handle signals
+  signal.signal(signal.SIGINT, signalhandler)  # 2
+  signal.signal(signal.SIGTERM, signalhandler)  # 15
+
+  # Load default endpoint config
+  if pathlib.Path('configs', 'default.json').is_file():
+    with open(pathlib.Path('configs', 'default.json'), 'r') as file:
+      defaultendpointconfig = json.load(file)
+  else:
+    mainlogger.warning(f"Did not find default endpoint config file")
+    sys.exit(1)
+
+  # Collect information about endpoints
+  mainconfig['endpoints'] = getendpointsinfo()
+  saveendpointinfotofile(mainconfig['endpoints'])
+
+  # Check if Prometheus is enabled for any endpoint
+  prom_enabled = any(config.get('prometheus', {}).get('enabled', False) for config in mainconfig['endpoints'].values())
+
+  # Set worker type and prepare data sharing
+  if args.threads:
+    sharedwithmain = {}
+  else:
+    multiprocessing.set_start_method('fork')
+    # Prepare Prometheus multiprocess directory
+    if prom_enabled:
+      if os.path.exists('prom_metrics'):
+        shutil.rmtree('prom_metrics')
+      os.makedirs('prom_metrics')
+      os.environ['PROMETHEUS_MULTIPROC_DIR'] = 'prom_metrics'
+    manager = multiprocessing.Manager()
+    sharedwithmain = manager.dict()
+
+  # Temp file for storing endpoint information
+  endpointinfofile = tempfile.NamedTemporaryFile(mode='w+', delete=False)
+  endpointinfofile.close()
+
+
+
+
+
+  # Data
   dashboardconfig = {
+
     'maxwidth': 24,
     'header': {
       'height': 1
@@ -681,31 +809,62 @@ if __name__ == '__main__':
     'region': args.region
   }
 
-  # Load default endpoint config
-  if pathlib.Path('configs', 'default.json').is_file():
-    with open(pathlib.Path('configs', 'default.json'), 'r') as file:
-      defaultendpointconfig = json.load(file)
-  else:
-    mainlogger.warning(f"Did not find default endpoint config file")
-    sys.exit(1)
-
-  # Temp file for storing endpoint information
-  endpointinfofile = tempfile.NamedTemporaryFile(mode='w+', delete=False)
-  endpointinfofile.close()
-
-  # Collect information about endpoints
-  mainconfig['endpoints'] = getendpointsinfo()
-  saveendpointinfotofile(mainconfig['endpoints'])
-
   # Prepare dasbhoard templates
   env = Environment(loader=FileSystemLoader('templates'), autoescape=select_autoescape(), trim_blocks=True, lstrip_blocks=True)
+
   env.globals['getpositions'] = getpositions
   env.globals['initpositions'] = initpositions
+
+  # Start Prometheus HTTP server if enabled
+  if prom_enabled:
+    if os.environ.get('PROMETHEUS_MULTIPROC_DIR'):
+      init_prom_metrics()
+    prom_port = next((config['prometheus']['port'] for config in mainconfig['endpoints'].values() if config.get('prometheus', {}).get('enabled')), 8000)
+
+    
+    class PrometheusHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            try:
+                if self.path == '/metrics':
+                    registry = CollectorRegistry()
+                    if not args.threads:
+                        multiprocess.MultiProcessCollector(registry)
+                    else:
+                        from prometheus_client import REGISTRY
+                        registry = REGISTRY
+                    
+                    data = generate_latest(registry)
+                    self.send_response(200)
+                    self.send_header('Content-Type', CONTENT_TYPE_LATEST)
+                    self.send_header('Content-Length', str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+            except Exception as e:
+                mainlogger.error(f"Error in PrometheusHandler: {e}")
+                self.send_response(500)
+                self.end_headers()
+
+        def log_message(self, format, *args):
+            # Silence default logging to stdout
+            pass
+
+    try:
+      _server = HTTPServer(('', prom_port), PrometheusHandler)
+      _thread = threading.Thread(target=_server.serve_forever, daemon=True)
+      _thread.start()
+      mainlogger.info(f"Started Prometheus HTTP server on port {prom_port}")
+    except Exception as e:
+      mainlogger.error(f"Failed to start Prometheus HTTP server on port {prom_port}. Exception: {e}")
+
 
   # Start monitor workers
   for key, value in mainconfig['endpoints'].items():
     startmonitorworker(key, value)
   mainlogger.info(f"Now monitoring {len(mainconfig['workers'])} endpoints")
+
 
   # Main loop
   try:
@@ -730,6 +889,13 @@ if __name__ == '__main__':
       flag.set() # noqa
     for worker in mainconfig['workers'].values():
       worker.join() # noqa
+    # Clean up Prometheus multiprocess directory
+    if not args.threads and os.path.exists('prom_metrics'):
+      try:
+        shutil.rmtree('prom_metrics')
+      except Exception:
+        pass
+
 
 
 

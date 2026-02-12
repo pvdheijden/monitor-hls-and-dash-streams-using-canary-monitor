@@ -6,7 +6,10 @@
     "save": {
       "local": false
     },
-    "hlsrenditions": [ "video", "audio" ],
+    "hlsrenditions": [
+      "video",
+      "audio"
+    ],
     "adsegmentprefix": "asset"
   },
   "tracking": {
@@ -27,12 +30,21 @@
   "validations": {
     "perform": true,
     "custom": {
-      "requiredrenditions": [ "video", "audio" ],
-      "adbreaksctesignals": [ "spliceinsert" ],
+      "requiredrenditions": [
+        "video",
+        "audio"
+      ],
+      "adbreaksctesignals": [
+        "spliceinsert"
+      ],
       "checkadbreakscteduration": true,
       "maxadbreakdurationdelta": 0.5,
       "maxptsdelta": 0.1,
       "maxfuturesegmentavailability": 10
     }
+  },
+  "prometheus": {
+    "enabled": true,
+    "port": 8000
   }
 }

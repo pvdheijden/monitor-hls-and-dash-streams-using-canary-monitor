@@ -1,0 +1,33 @@
+services:
+  canarymonitor:
+    build: .
+    command: [ "-jl", "-na" ]
+    volumes:
+      - ./origins:/app/origins
+      - ./configs:/app/configs
+      - ./logs:/app/logs
+      - ./archive:/app/archive
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:latest
+    volumes:
+      - ./docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+    ports:
+      - "9090:9090"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./docker/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources
+      - ./docker/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards
+      - ./templates/grafana_dashboard.json:/var/lib/grafana/dashboards/grafana_dashboard.json
+    environment:
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
+    restart: unless-stopped

@@ -50,11 +50,17 @@
   "loggers": {
     "service": {
       "level": "DEBUG",
-      "handlers": ["fileservice"]
+      "handlers": [
+        "fileservice",
+        "consoleservice"
+      ]
     },
     "monitor": {
       "level": "DEBUG",
-      "handlers": ["filemonitor"]
+      "handlers": [
+        "filemonitor",
+        "consolemonitor"
+      ]
     }
   }
 }

@@ -7,3 +7,4 @@ archive/*
 configs/*
 !configs/default.json
 loggingconfig.json
+prom_metrics/
